@@ -21,10 +21,14 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/felixge/httpsnoop"
+	"github.com/go-logr/logr"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/spf13/pflag"
 	prombridge "go.opentelemetry.io/contrib/bridges/prometheus"
@@ -39,6 +43,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.22.0"
 	"google.golang.org/protobuf/proto"
 
+	"k8s.io/client-go/rest"
 	klog "k8s.io/klog/v2"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -267,12 +272,34 @@ func (r *serviceRegistry) Gather() ([]*dto.MetricFamily, error) {
 	return families, err
 }
 
+// finalScrapeTimeout bounds how long RunWithMetrics keeps serving metrics after
+// its work returns, waiting for a final scrape. It exceeds the 30s default
+// scrape interval.
+const finalScrapeTimeout = 35 * time.Second
+
 // ServeMetrics serves the controller-runtime registry at /metrics on
 // bindAddress, as a controller-runtime manager does, for processes that don't
 // run a manager. An empty address means :8080, and "0" disables the server.
 // It blocks until the context is done.
+//
+// Deprecated: Use RunWithMetrics, which stops the process's work when metrics
+// cannot be served.
 func (o *CoreOptions) ServeMetrics(ctx context.Context, bindAddress string) error {
-	server, err := metricsserver.NewServer(metricsserver.Options{BindAddress: bindAddress}, nil, nil)
+	return serveMetrics(ctx, bindAddress, 0)
+}
+
+// serveMetrics serves metrics as ServeMetrics does, but once ctx is done keeps
+// serving until a scrape that started after that has succeeded, or timeout has
+// passed.
+func serveMetrics(ctx context.Context, bindAddress string, timeout time.Duration) error {
+	final := newFinalScrape()
+
+	server, err := metricsserver.NewServer(metricsserver.Options{
+		BindAddress: bindAddress,
+		FilterProvider: func(*rest.Config, *http.Client) (metricsserver.Filter, error) {
+			return final.filter, nil
+		},
+	}, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -281,7 +308,158 @@ func (o *CoreOptions) ServeMetrics(ctx context.Context, bindAddress string) erro
 		return nil
 	}
 
-	return server.Start(ctx)
+	serveCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
+	defer stop()
+
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-serveCtx.Done():
+			return
+		}
+
+		final.arm()
+
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+
+		select {
+		case <-final.done:
+		case <-timer.C:
+		case <-serveCtx.Done():
+		}
+
+		stop()
+	}()
+
+	return server.Start(serveCtx)
+}
+
+// finalScrape closes done when a scrape that started after arm succeeds.
+type finalScrape struct {
+	armed atomic.Bool
+	done  chan struct{}
+	once  sync.Once
+}
+
+func newFinalScrape() *finalScrape {
+	return &finalScrape{done: make(chan struct{})}
+}
+
+func (f *finalScrape) arm() {
+	f.armed.Store(true)
+}
+
+func (f *finalScrape) filter(_ logr.Logger, handler http.Handler) (http.Handler, error) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		armed := f.armed.Load()
+
+		status := http.StatusOK
+
+		handler.ServeHTTP(httpsnoop.Wrap(w, httpsnoop.Hooks{
+			WriteHeader: func(next httpsnoop.WriteHeaderFunc) httpsnoop.WriteHeaderFunc {
+				return func(code int) {
+					status = code
+					next(code)
+				}
+			},
+		}), r)
+
+		if armed && status == http.StatusOK {
+			f.once.Do(func() { close(f.done) })
+		}
+	}), nil
+}
+
+// RunWithMetrics serves metrics on bindAddress, as ServeMetrics does, while run
+// does the process's work. If metrics cannot be served, run is stopped through
+// its context, as a manager stops when its metrics server fails. Metrics are
+// served until run returns, including while it stops after ctx is done, so
+// what it records while stopping is served too.
+//
+// After run returns, metrics are served until a scrape that started after that
+// has succeeded, so the last values are collected, or for at most 35s (longer
+// than the default 30s scrape interval). The pod's termination grace period
+// must allow for that on top of run's own shutdown. RunWithMetrics returns
+// once the metrics server has stopped. It returns the metrics error if that
+// stopped run, and otherwise run's result. Disabled metrics ("0") do not stop
+// run.
+func (o *CoreOptions) RunWithMetrics(ctx context.Context, bindAddress string, run func(context.Context) error) error {
+	return runWithMetrics(ctx, func(ctx context.Context) error {
+		return serveMetrics(ctx, bindAddress, finalScrapeTimeout)
+	}, run)
+}
+
+func runWithMetrics(ctx context.Context, serveMetrics, run func(context.Context) error) error {
+	runCtx, stopRun := context.WithCancelCause(ctx)
+	defer stopRun(nil)
+
+	// Not stopped by ctx: metrics stop only once run has returned.
+	metricsCtx, stopMetrics := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopMetrics()
+
+	metricsDone := make(chan struct{})
+
+	go func() {
+		defer close(metricsDone)
+
+		if err := serveMetrics(metricsCtx); err != nil {
+			stopRun(metricsError{err})
+		}
+	}()
+
+	runErr := run(runCtx)
+
+	// Only the first cause is kept, so once run has returned, a metrics error
+	// from being stopped cannot replace its result.
+	stopRun(nil)
+	stopMetrics()
+	<-metricsDone
+
+	var failed metricsError
+	if errors.As(context.Cause(runCtx), &failed) {
+		return failed.err
+	}
+
+	return runErr
+}
+
+// metricsError is the cause when the metrics server stops RunWithMetrics' work.
+type metricsError struct{ err error }
+
+func (e metricsError) Error() string { return e.err.Error() }
+
+// ServeHTTP runs serve, e.g. server.ListenAndServe, until ctx is done, then shuts
+// server down gracefully, waiting up to shutdownTimeout for requests in flight.
+// A server closed by that shutdown is not an error. Call it from the work
+// passed to RunWithMetrics to run an API server alongside its metrics.
+func ServeHTTP(ctx context.Context, server *http.Server, serve func() error, shutdownTimeout time.Duration) error {
+	errs := make(chan error, 1)
+
+	go func() { errs <- serve() }()
+
+	select {
+	case err := <-errs:
+		return ignoreServerClosed(err)
+	case <-ctx.Done():
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+	defer cancel()
+
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		return err
+	}
+
+	return ignoreServerClosed(<-errs)
+}
+
+func ignoreServerClosed(err error) error {
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+
+	return err
 }
 
 // ServerOptions are shared across all servers.
