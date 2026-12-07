@@ -310,7 +310,7 @@ kubectl -n pact-broker create secret generic pact-broker-auth-read \
 
 **Deploy to Development Cluster**:
 ```bash
-# Deploy to nks-dev-glo1 cluster
+# Deploy to uni-dev-glo1 cluster
 make pact-broker-deploy-dev
 ```
 
@@ -329,7 +329,7 @@ make pact-broker-status
 kubectl -n pact-broker get ingress pact-broker -o wide
 
 # Validate ingress
-curl -u admin:<WRITE_PASSWORD> https://pact.nks-dev.glo1.nscale.com
+curl -u admin:<WRITE_PASSWORD> https://pact.uni-dev.glo1.nscale.com
 # or
 curl -u admin:<WRITE_PASSWORD> https://pact.nks-stg.europe-west2.nscale.com
 
@@ -338,7 +338,7 @@ make pact-broker-logs-k8s
 ```
 
 **Cluster URLs**:
-- **Dev**: https://pact.nks-dev.glo1.nscale.com
+- **Dev**: https://pact.uni-dev.glo1.nscale.com
 - **UAT**: https://pact.nks-stg.europe-west2.nscale.com
 
 Credentials are whatever was set in the `pact-broker-auth-write` and `pact-broker-auth-read` secrets above; the chart does not define them.
