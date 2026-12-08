@@ -292,7 +292,7 @@ For shared development and UAT environments, deploy the Pact Broker to your Kube
 - Cluster access configured with `kubectl`
 - Helm 3 installed
 - namespace created against cluster (for example `kubectl create namespace pact-broker`)
-- a default StorageClass for the 8Gi PVC
+- a StorageClass for the 8Gi PVC: `csi-cinder-sc-retain` on DEV, the cluster default on UAT
 - an ingress controller answering to class `nginx`
 - Secrets created in namespace as per below.
 
