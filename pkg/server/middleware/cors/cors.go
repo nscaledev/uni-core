@@ -66,9 +66,10 @@ func (c *CORS) Middleware(next http.Handler) http.Handler {
 		// All requests get the allow origin header.  BUT only one!
 		c.setAllowOrigin(w, r)
 
-		// For normal requests handle them.
 		if r.Method != http.MethodOptions {
+			w.Header().Add("Access-Control-Expose-Headers", "ETag")
 			next.ServeHTTP(w, r)
+
 			return
 		}
 
@@ -100,6 +101,7 @@ func (c *CORS) Middleware(next http.Handler) http.Handler {
 		headers := []string{
 			"Authorization",
 			"Content-Type",
+			"If-Match",
 			"traceparent",
 			"tracestate",
 		}

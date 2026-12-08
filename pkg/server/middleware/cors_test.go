@@ -104,7 +104,7 @@ func defaultExpectedHeadersWithOrigin(t *testing.T, origin string) http.Header {
 	header := http.Header{}
 	header.Add("Access-Control-Allow-Origin", origin)
 	header.Add("Access-Control-Allow-Methods", "GET, OPTIONS")
-	header.Add("Access-Control-Allow-Headers", "Authorization, Content-Type, traceparent, tracestate")
+	header.Add("Access-Control-Allow-Headers", "Authorization, Content-Type, If-Match, traceparent, tracestate")
 	header.Add("Access-Control-Max-Age", "0")
 
 	return header
@@ -172,4 +172,23 @@ func TestCORSBadRequestMethod(t *testing.T) {
 
 	handler.ServeHTTP(w, r)
 	require.Equal(t, http.StatusBadRequest, w.Code)
+}
+
+func TestCORSRequestExposesETag(t *testing.T) {
+	t.Parallel()
+
+	handler := getHandler(t, getOptions(t))
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+	r.Header.Add("Origin", origin)
+
+	handler.ServeHTTP(w, r)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	header := http.Header{}
+	header.Add("Access-Control-Allow-Origin", "*")
+	header.Add("Access-Control-Expose-Headers", "ETag")
+
+	require.Equal(t, header, w.Header())
 }
