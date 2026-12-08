@@ -542,6 +542,21 @@ entries:
     version: v0.1.0
   unikorn-core:
   - apiVersion: v2
+    appVersion: 1.24.1
+    created: "2026-12-08T11:05:31.32908804Z"
+    dependencies:
+    - name: unikorn-common
+      repository: https://nscaledev.github.io/uni-helm-common
+      version: 0.1.17
+    description: A Helm chart for deploying Unikorn Core
+    digest: 6a6ca59b8483be379046fa7373300cad49b30ce8725ae395c489b8c5060e871f
+    icon: https://assets.unikorn-cloud.org/images/logos/dark-on-light/icon.svg
+    name: unikorn-core
+    type: application
+    urls:
+    - https://github.com/nscaledev/uni-core/releases/download/v1.24.1/unikorn-core-1.24.1.tgz
+    version: 1.24.1
+  - apiVersion: v2
     appVersion: 1.24.0
     created: "2026-11-30T16:40:32.562448864Z"
     dependencies:
@@ -2476,4 +2491,4 @@ entries:
     urls:
     - https://github.com/unikorn-cloud/core/releases/download/v0.1.50/unikorn-core-v0.1.50.tgz
     version: v0.1.50
-generated: "2026-11-30T16:40:32.563105982Z"
+generated: "2026-12-08T11:05:31.32957921Z"
