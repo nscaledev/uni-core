@@ -149,8 +149,8 @@ func (e *Error) Write(w http.ResponseWriter, r *http.Request) {
 		ErrorDescription: e.description,
 	}
 
-	if id := trace.SpanContextFromContext(r.Context()).TraceID().String(); id != "" {
-		ge.TraceId = ptr.To(id)
+	if id := trace.SpanContextFromContext(r.Context()).TraceID(); id.IsValid() {
+		ge.TraceId = ptr.To(id.String())
 	}
 
 	body, err := json.Marshal(ge)

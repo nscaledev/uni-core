@@ -14,7 +14,7 @@ For the OpenAPI route-resolution contract that this stack depends on, see [pkg/o
 
 - This is the canonical shared middleware stack for platform APIs, not a miscellaneous collection of unrelated HTTP helpers.
 - Middleware in this directory is designed to cooperate as a request pipeline. Ordering is part of the contract.
-- `opentelemetry` must establish trace context early because the trace ID is a customer-facing correlation handle for failures and a primary way to connect support requests to logs and telemetry.
+- `opentelemetry` must establish trace context early because the trace ID is a customer-facing correlation handle for failures and a primary way to connect support requests to logs and telemetry. It only traces requests that resolve to a route in the schema, so probes and scanners do not fill the trace backend; it resolves the route itself, before the span starts, and `routeresolver` reuses that result rather than resolving again. Requests the resolver rejects (unknown path, or a method the schema does not allow) are therefore answered without a trace ID.
 - `logging` depends on request context and response metrics to produce useful request and response records without exposing obviously sensitive headers.
 - `metrics` records request rate, errors and duration for every request. It goes immediately before `routeresolver`, because the resolver answers requests it cannot resolve (unknown path, or a method the schema does not allow) without calling the next handler. The resolver reports the resolved route back to it through `routeresolver.WithResolvedHook`, so it labels requests by route template and path parameters never become label values. Unresolved requests are recorded under the route `unmatched`, and methods other than the standard ones under `_OTHER`. The stored names `http_server_request_duration_seconds{route,method,status_class}` and `http_server_active_requests{route,method}` are queried by dashboards and must not change.
 - `routeresolver` is load-bearing shared middleware. It resolves OpenAPI route metadata once and stashes it in context for downstream consumers. See [pkg/openapi/README.md](/home/simon/src/github.com/unikorn-cloud/core/pkg/openapi/README.md).
@@ -29,10 +29,12 @@ Servers chain the shared middleware in this order:
 ```go
 m, err := metrics.New(otel.Meter(constants.Application))
 // ...
-router.Use(opentelemetry.New(serviceName, version).Middleware)
+resolver := routeresolver.New(schema)
+
+router.Use(opentelemetry.New(serviceName, version, resolver).Middleware)
 router.Use(logging.New().Middleware)
 router.Use(m.Middleware)
-router.Use(routeresolver.New(schema).Middleware)
+router.Use(resolver.Middleware)
 router.Use(cors.New(corsOptions).Middleware)
 ```
 

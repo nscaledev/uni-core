@@ -21,10 +21,12 @@ limitations under the License.
 //
 //	m, err := metrics.New(otel.Meter(constants.Application))
 //	...
-//	router.Use(opentelemetry.New(serviceName, version).Middleware)
+//	resolver := routeresolver.New(schema)
+//
+//	router.Use(opentelemetry.New(serviceName, version, resolver).Middleware)
 //	router.Use(logging.New().Middleware)
 //	router.Use(m.Middleware)
-//	router.Use(routeresolver.New(schema).Middleware)
+//	router.Use(resolver.Middleware)
 //	router.Use(cors.New(corsOptions).Middleware)
 //
 // The resolver answers requests it cannot resolve without calling the next

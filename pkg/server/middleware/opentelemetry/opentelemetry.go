@@ -32,6 +32,8 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.22.0"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/unikorn-cloud/core/pkg/server/middleware/routeresolver"
+
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -190,20 +192,34 @@ func httpStatusToOtelCode(status int) (codes.Code, string) {
 type OpenTelemetry struct {
 	serviceName string
 	version     string
+	resolver    *routeresolver.RouteResolver
 }
 
-func New(serviceName, version string) *OpenTelemetry {
+func New(serviceName, version string, resolver *routeresolver.RouteResolver) *OpenTelemetry {
 	return &OpenTelemetry{
 		serviceName: serviceName,
 		version:     version,
+		resolver:    resolver,
 	}
 }
 
-// Middleware attaches logging context to the request.
+// Middleware starts a span for each request to a route in the schema, and
+// attaches logging context carrying the span and trace IDs. Requests to
+// anything else, typically probes and scanners, are passed through untraced
+// for the route resolver to reject. The resolved route is stashed in the
+// context so the route resolver does not resolve it again.
 func (o *OpenTelemetry) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		info, err := o.resolver.Resolve(r)
+		if err != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		ctx := o.resolver.NewContext(r.Context(), info)
+
 		// Extract the tracing information from the HTTP headers.
-		ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+		ctx = otel.GetTextMapPropagator().Extract(ctx, propagation.HeaderCarrier(r.Header))
 
 		// Add in service information.
 		var attr []attribute.KeyValue
