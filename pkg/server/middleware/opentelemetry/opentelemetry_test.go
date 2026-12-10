@@ -29,6 +29,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	semconv "go.opentelemetry.io/otel/semconv/v1.22.0"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/unikorn-cloud/core/pkg/openapi/helpers"
@@ -55,7 +56,8 @@ paths:
 `
 
 const (
-	projectPath = "/api/v1/projects/first"
+	projectRoute = "/api/v1/projects/{projectID}"
+	projectPath  = "/api/v1/projects/first"
 
 	// A W3C traceparent header; the trace ID is its second field.
 	incomingTraceParent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
@@ -65,7 +67,9 @@ const (
 // TestTracesResolvedRoutesOnly checks that a span is started for requests that
 // resolve to a route in the schema, including CORS preflights for one, and for
 // nothing else; that a span continues the trace a request arrives with; and
-// that a rejected request's error carries no trace ID. The tracer provider and
+// that a rejected request's error carries no trace ID; and that a span is
+// named after the method and route template, with the path as an attribute.
+// The tracer provider and
 // propagator are global, so this must stay the only test in the package that
 // sets them.
 func TestTracesResolvedRoutesOnly(t *testing.T) {
@@ -88,7 +92,7 @@ func TestTracesResolvedRoutesOnly(t *testing.T) {
 	router := chi.NewRouter()
 	router.Use(opentelemetry.New("test", "v0", resolver).Middleware)
 	router.Use(resolver.Middleware)
-	router.Get("/api/v1/projects/{projectID}", func(w http.ResponseWriter, r *http.Request) {
+	router.Get(projectRoute, func(w http.ResponseWriter, r *http.Request) {
 		traceIDsInHandler = append(traceIDsInHandler, trace.SpanContextFromContext(r.Context()).TraceID().String())
 
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -131,9 +135,11 @@ func TestTracesResolvedRoutesOnly(t *testing.T) {
 
 	for _, span := range ended {
 		assert.Equal(t, trace.SpanKindServer, span.SpanKind())
+		assert.Contains(t, span.Attributes(), semconv.HTTPRoute(projectRoute))
+		assert.Contains(t, span.Attributes(), semconv.URLPath(projectPath))
 
 		names = append(names, span.Name())
 	}
 
-	assert.Equal(t, []string{projectPath, projectPath}, names)
+	assert.Equal(t, []string{"GET " + projectRoute, "OPTIONS " + projectRoute}, names)
 }

@@ -208,6 +208,10 @@ func New(serviceName, version string, resolver *routeresolver.RouteResolver) *Op
 // anything else, typically probes and scanners, are passed through untraced
 // for the route resolver to reject. The resolved route is stashed in the
 // context so the route resolver does not resolve it again.
+//
+// The span is named after the method and the route's path template, as the
+// OpenTelemetry HTTP conventions require, so every request to a route shares
+// one name; the request's actual path is the url.path attribute.
 func (o *OpenTelemetry) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		info, err := o.resolver.Resolve(r)
@@ -226,12 +230,13 @@ func (o *OpenTelemetry) Middleware(next http.Handler) http.Handler {
 
 		attr = append(attr, semconv.ServiceName(o.serviceName))
 		attr = append(attr, semconv.ServiceVersion(o.version))
+		attr = append(attr, semconv.HTTPRoute(info.Route.Path))
 		attr = append(attr, httpRequestAttributes(r)...)
 
 		tracer := otel.GetTracerProvider().Tracer("opentelemetry middleware")
 
 		// Begin the span processing.
-		name := r.URL.Path
+		name := r.Method + " " + info.Route.Path
 
 		ctx, span := tracer.Start(ctx, name, trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(attr...))
 		defer span.End()
