@@ -72,43 +72,60 @@ func New(schema *helpers.Schema) *RouteResolver {
 	}
 }
 
+type resolvedByKeyType int
+
+const resolvedByKey resolvedByKeyType = iota
+
+// NewContext stashes route info this resolver produced, for FromContext.
+// Earlier middleware that called Resolve uses it so that Middleware does not
+// resolve again; Middleware ignores route info stashed by another resolver.
+func (m *RouteResolver) NewContext(ctx context.Context, info *RouteInfo) context.Context {
+	ctx = context.WithValue(ctx, RouteInfoKey, info)
+
+	return context.WithValue(ctx, resolvedByKey, m)
+}
+
+// Resolve finds the OpenAPI route for a request. A CORS preflight is resolved
+// as the method it asks for, since that is the request the server would serve.
+func (m *RouteResolver) Resolve(r *http.Request) (*RouteInfo, error) {
+	if r.Method == http.MethodOptions {
+		method := r.Header.Get("Access-Control-Request-Method")
+		if method == "" {
+			return nil, servererrors.OAuth2InvalidRequest("OPTIONS missing Access-Control-Request-Method header")
+		}
+
+		r = r.Clone(r.Context())
+		r.Method = method
+	}
+
+	route, parameters, err := m.schema.FindRoute(r)
+	if err != nil {
+		return nil, err
+	}
+
+	info := &RouteInfo{
+		Route:      route,
+		Parameters: parameters,
+	}
+
+	return info, nil
+}
+
 func (m *RouteResolver) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		routeRequest := r
-
-		// CORS requests are special in that they are emulated, so we
-		// need to resolve the correct method for the route before passing
-		// it to the CORS middleware for handling.
-		if r.Method == http.MethodOptions {
-			method := r.Header.Get("Access-Control-Request-Method")
-			if method == "" {
-				servererrors.HandleError(w, r, servererrors.OAuth2InvalidRequest("OPTIONS missing Access-Control-Request-Method header"))
+		info, err := FromContext(r.Context())
+		if err != nil || r.Context().Value(resolvedByKey) != m {
+			info, err = m.Resolve(r)
+			if err != nil {
+				servererrors.HandleError(w, r, err)
 				return
 			}
-
-			routeRequest = r.Clone(r.Context())
-			routeRequest.Method = method
-		}
-
-		route, parameters, err := m.schema.FindRoute(routeRequest)
-		if err != nil {
-			servererrors.HandleError(w, r, err)
-			return
-		}
-
-		info := &RouteInfo{
-			Route:      route,
-			Parameters: parameters,
 		}
 
 		if hook, ok := r.Context().Value(resolvedHookKey).(func(*RouteInfo)); ok {
 			hook(info)
 		}
 
-		ctx := context.WithValue(r.Context(), RouteInfoKey, info)
-
-		request := r.Clone(ctx)
-
-		next.ServeHTTP(w, request)
+		next.ServeHTTP(w, r.Clone(m.NewContext(r.Context(), info)))
 	})
 }
