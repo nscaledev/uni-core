@@ -6,11 +6,13 @@ Lets an operator reserve tag prefixes so that only callers holding a named RBAC 
 
 UNI reserves nothing. Every prefix is deployment configuration, set with `--reserved-tag-prefixes=<prefix>=<permission>,...`. The default is empty, which leaves behaviour unchanged.
 
-The permission is an Identity RBAC permission name, what Identity's roles and ACLs call an endpoint, for example `example:tags`. It is a free string: it needs no registering, and a caller holds it once a role bound to them lists it with the operation. For example, `--reserved-tag-prefixes=example.org/=example:tags` with a role granting `example:tags: [create, update]`.
+The permission is an Identity RBAC permission name, what Identity's roles and ACLs call an endpoint, for example `example:tags`. It is a free string: it needs no registering, and a caller holds it once a role bound to them lists it with the operation. For example, `--reserved-tag-prefixes=nscale.com/=example:tags` with a role granting `example:tags: [create, update]`.
 
 ## Rules
 
-- A tag is reserved when its name starts with a configured prefix, compared under Unicode case folding. Stored names are never rewritten.
+- A tag is reserved when its name matches a configured prefix: it starts with the prefix, compared under Unicode case folding. Stored names are never rewritten.
+- A prefix may start with `*.` to match any number of leading labels, including none: `*.nscale.com/` matches `nscale.com/x` and `a.b.nscale.com/x`, but not `notnscale.com/x`. Labels stop at the first `/`, so `other/key.nscale.com/x` is unreserved.
+- Where several prefixes match, the longest literal wins, and a plain prefix beats a wildcard of the same literal. With `*.nscale.com/` and `*.k8s.nscale.com/`, `infra.k8s.nscale.com/x` falls under the second. Reserving a whole domain this way, under a permission no role holds, leaves nothing under it writable until a service claims its own slice.
 - The caller owns a prefix when it holds the prefix's permission for the operation being served (`create` on create, `update` on update) at the resource's scope. Each prefix is judged on its own.
 - `OnCreate`: a reserved tag the caller does not own refuses the whole request with 403, naming the tag.
 - `OnUpdate`: under a prefix the caller owns, the request decides, so omitting a tag removes it. Under one it does not own, the stored tags are kept and the request is ignored, with no error.
@@ -28,7 +30,7 @@ A change takes effect when the server restarts with the new flag. During a rolli
 
 ## Invariants And Guard Rails
 
-- Call `Validate` at startup. It refuses empty prefixes, empty permissions, and prefixes where one starts with another, so a tag matches at most one prefix.
+- Call `Validate` at startup. It refuses empty prefixes, empty permissions, plain prefixes where one starts with another, and wildcards sharing a literal; a wildcard may otherwise overlap anything.
 - The service supplies `Holds`, because core cannot depend on identity. It must not record a refusal: a false answer is normal on every non-owner update.
 - Call `OnUpdate` with the stored tags of the version being written, under an optimistic lock, or a non-owner's write can restore a value the owner just changed.
 - Every handler that writes tags in a service configured with a prefix must call the helper. A handler that does not is unprotected, silently.

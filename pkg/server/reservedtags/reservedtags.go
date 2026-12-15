@@ -46,11 +46,12 @@ type Options struct {
 }
 
 func (o *Options) AddFlags(f *pflag.FlagSet) {
-	f.StringToStringVar(&o.Prefixes, "reserved-tag-prefixes", nil, "Reserved tag prefixes, as prefix=permission pairs, where permission is an Identity RBAC permission (endpoint) name such as example:tags. Only callers holding the permission may write tags under the prefix.")
+	f.StringToStringVar(&o.Prefixes, "reserved-tag-prefixes", nil, "Reserved tag prefixes, as prefix=permission pairs, where permission is an Identity RBAC permission (endpoint) name such as example:tags. Only callers holding the permission may write tags under the prefix. A prefix may start with *. to match any number of leading labels, including none; the longest literal wins.")
 }
 
-// Validate refuses empty or malformed entries, and prefixes that overlap, so
-// no tag can match more than one prefix.
+// Validate refuses empty or malformed entries, plain prefixes where one starts
+// with another, and wildcards sharing a literal. A wildcard may overlap a plain
+// prefix or a longer wildcard: match picks the most specific.
 func (o *Options) Validate() error {
 	for prefix, permission := range o.Prefixes {
 		if prefix == "" {
@@ -62,19 +63,38 @@ func (o *Options) Validate() error {
 		}
 
 		// Catches a space after a comma, or a prefix containing "=" that
-		// pflag split early, either of which would reserve the wrong thing.
-		if strings.TrimSpace(prefix) != prefix || strings.TrimSpace(permission) != permission || strings.Contains(permission, "=") {
+		// pflag split early, either of which would reserve the wrong thing,
+		// and a wildcard with nothing after it.
+		if strings.TrimSpace(prefix) != prefix || strings.TrimSpace(permission) != permission || strings.Contains(permission, "=") || prefix == "*." {
 			return fmt.Errorf("%w: %q=%q", ErrMalformed, prefix, permission)
 		}
 
 		for other := range o.Prefixes {
-			if other != prefix && hasPrefixFold(other, prefix) {
+			if overlaps(prefix, other) {
 				return fmt.Errorf("%w: %q and %q", ErrOverlap, prefix, other)
 			}
 		}
 	}
 
 	return nil
+}
+
+// overlaps reports whether two distinct configured prefixes leave a tag
+// without a defined owner: two plain prefixes where other starts with prefix,
+// or two wildcards of the same literal. A wildcard may overlap anything else.
+func overlaps(prefix, other string) bool {
+	literal, wildcard := strings.CutPrefix(prefix, "*.")
+	otherLiteral, otherWildcard := strings.CutPrefix(other, "*.")
+
+	if other == prefix || wildcard != otherWildcard {
+		return false
+	}
+
+	if wildcard {
+		return strings.EqualFold(literal, otherLiteral)
+	}
+
+	return hasPrefixFold(otherLiteral, literal)
 }
 
 // Holds reports whether the caller holds the permission for the operation being
@@ -138,16 +158,57 @@ func (o *Options) OnUpdate(ctx context.Context, stored, incoming unikornv1core.T
 	return out
 }
 
-// match returns the reserved prefix the tag name falls under, and its permission.
-// Validate guarantees at most one prefix matches.
+// match returns the reserved prefix the tag name falls under, as configured,
+// and its permission. Where several match, the longest literal wins, a plain
+// prefix beats a wildcard of the same literal, and two wildcards whose
+// literals are equally long tie-break on the prefix string.
 func (o *Options) match(name string) (string, string, bool) {
+	var bestPrefix, bestPermission string
+
+	best := -1
+
 	for prefix, permission := range o.Prefixes {
-		if hasPrefixFold(name, prefix) {
-			return prefix, permission, true
+		literal, wildcard := strings.CutPrefix(prefix, "*.")
+
+		if !matches(name, literal, wildcard) {
+			continue
+		}
+
+		// Longest literal first, then plain over wildcard, so map order never decides.
+		score := 2 * utf8.RuneCountInString(literal)
+		if !wildcard {
+			score++
+		}
+
+		if score > best || score == best && prefix < bestPrefix {
+			best, bestPrefix, bestPermission = score, prefix, permission
 		}
 	}
 
-	return "", "", false
+	return bestPrefix, bestPermission, best >= 0
+}
+
+// matches reports whether name starts with literal, or, for a wildcard, with
+// literal preceded by zero or more labels each ending in ".". Labels stop at
+// the first "/": the part after it is the key, and skipping into it would let
+// the key choose the owner.
+func matches(name, literal string, wildcard bool) bool {
+	for {
+		if hasPrefixFold(name, literal) {
+			return true
+		}
+
+		if !wildcard {
+			return false
+		}
+
+		i := strings.IndexAny(name, "./")
+		if i < 0 || name[i] == '/' {
+			return false
+		}
+
+		name = name[i+1:]
+	}
 }
 
 // hasPrefixFold is strings.HasPrefix under Unicode simple case folding, as
