@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -106,56 +107,79 @@ type Holds func(permission string) bool
 // caller does not own.
 func (o *Options) OnCreate(ctx context.Context, tags unikornv1core.TagList, holds Holds) error {
 	for _, tag := range tags {
-		prefix, permission, ok := o.match(tag.Name)
-		if !ok || holds(permission) {
-			continue
+		if prefix, ok := o.unowned(tag.Name, holds); ok {
+			return refuse(ctx, "create", prefix, tag.Name)
 		}
-
-		log.FromContext(ctx).Info("reserved tag rejected on create", "prefix", prefix, "tag", tag.Name)
-
-		return servererrors.HTTPForbidden(fmt.Sprintf("tag %q is reserved", tag.Name))
 	}
 
 	return nil
 }
 
-// OnUpdate returns the tags to store. Under a prefix the caller owns, the
-// request decides. Under one it does not own, the stored tags are kept and
-// the request is ignored. The result is the accepted request tags in request
-// order, then the kept stored tags in stored order.
-func (o *Options) OnUpdate(ctx context.Context, stored, incoming unikornv1core.TagList, holds Holds) unikornv1core.TagList {
-	if len(o.Prefixes) == 0 {
-		return incoming
+// OnUpdate refuses, with 403, an update that adds, removes or changes a tag
+// under a prefix the caller does not own: the request must carry exactly the
+// stored tags under such a prefix. Names may be reordered, but the values of
+// one name must keep their order, since TagList.Find returns the first.
+// Under a prefix the caller owns, the request decides. A nil error means the
+// caller stores incoming as sent.
+func (o *Options) OnUpdate(ctx context.Context, stored, incoming unikornv1core.TagList, holds Holds) error {
+	if len(o.Prefixes) == 0 || slices.Equal(stored, incoming) {
+		return nil
 	}
 
-	out := make(unikornv1core.TagList, 0, len(incoming))
-
-	// Prefixes where a non-owner tried to add a tag or change a value.
-	changed := map[string]bool{}
+	remaining := o.unownedValues(stored, holds)
 
 	for _, tag := range incoming {
-		prefix, permission, ok := o.match(tag.Name)
-		if !ok || holds(permission) {
-			out = append(out, tag)
+		prefix, ok := o.unowned(tag.Name, holds)
+		if !ok {
 			continue
 		}
 
-		if !stored.Contains(tag) {
-			changed[prefix] = true
+		values := remaining[tag.Name]
+		if len(values) == 0 || values[0] != tag.Value {
+			return refuse(ctx, "update", prefix, tag.Name)
+		}
+
+		remaining[tag.Name] = values[1:]
+	}
+
+	// Stored order, so the omission named is deterministic.
+	for _, tag := range stored {
+		if len(remaining[tag.Name]) > 0 {
+			prefix, _, _ := o.match(tag.Name)
+
+			return refuse(ctx, "update", prefix, tag.Name)
 		}
 	}
+
+	return nil
+}
+
+// unownedValues groups the values of the tags under prefixes the caller does
+// not own by name, in stored order.
+func (o *Options) unownedValues(stored unikornv1core.TagList, holds Holds) map[string][]string {
+	out := make(map[string][]string)
 
 	for _, tag := range stored {
-		if _, permission, ok := o.match(tag.Name); ok && !holds(permission) {
-			out = append(out, tag)
+		if _, ok := o.unowned(tag.Name, holds); ok {
+			out[tag.Name] = append(out[tag.Name], tag.Value)
 		}
-	}
-
-	for prefix := range changed {
-		log.FromContext(ctx).Info("reserved tag change ignored on update", "prefix", prefix)
 	}
 
 	return out
+}
+
+// unowned returns the reserved prefix the tag name falls under when the
+// caller does not own it.
+func (o *Options) unowned(name string, holds Holds) (string, bool) {
+	prefix, permission, ok := o.match(name)
+
+	return prefix, ok && !holds(permission)
+}
+
+func refuse(ctx context.Context, operation, prefix, name string) error {
+	log.FromContext(ctx).Info("reserved tag rejected on "+operation, "prefix", prefix, "tag", name)
+
+	return servererrors.HTTPForbidden(fmt.Sprintf("tag %q is reserved", name))
 }
 
 // match returns the reserved prefix the tag name falls under, as configured,

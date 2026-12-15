@@ -15,14 +15,14 @@ The permission is an Identity RBAC permission name, what Identity's roles and AC
 - Where several prefixes match, the longest literal wins, and a plain prefix beats a wildcard of the same literal. With `*.nscale.com/` and `*.k8s.nscale.com/`, `infra.k8s.nscale.com/x` falls under the second. Reserving a whole domain this way, under a permission no role holds, leaves nothing under it writable until a service claims its own slice.
 - The caller owns a prefix when it holds the prefix's permission for the operation being served (`create` on create, `update` on update) at the resource's scope. Each prefix is judged on its own.
 - `OnCreate`: a reserved tag the caller does not own refuses the whole request with 403, naming the tag.
-- `OnUpdate`: under a prefix the caller owns, the request decides, so omitting a tag removes it. Under one it does not own, the stored tags are kept and the request is ignored, with no error.
+- `OnUpdate`: under a prefix the caller owns, the request decides, so omitting a tag removes it. Under one it does not own, the request must carry exactly the stored tags under that prefix, else the whole request is refused with 403 naming the first tag that differs. Names may come back in any order, but the values of a name stored more than once must keep their order, since readers take the first.
 - Reads are unchanged.
 
 ## Changing The Configuration
 
 Stored tags are never rewritten, so changing the flag changes only who may write them from then on.
 
-- **Adding a prefix.** Existing tags under it stay as they are. Non-owners can no longer change or remove them, and a create that carries one is refused. A tag a user set by hand before the prefix was reserved becomes frozen for that user; only an owner, or a direct Kubernetes write, can change it. Scan for such tags before reserving. Grant the owner its permission, for both `create` and `update`, first: without `create` its creates are refused, and without `update` its tag changes are ignored silently.
+- **Adding a prefix.** Existing tags under it stay as they are. Non-owners can no longer change or remove them: a create that carries one is refused, and so is an update that omits or changes one. A tag a user set by hand before the prefix was reserved becomes frozen for that user; only an owner, or a direct Kubernetes write, can change it. A client that sends only the tags it knows about, rather than what it read, breaks under the new prefix. Scan clients as well as tags before reserving. Grant the owner its permission, for both `create` and `update`, first: without either, its own writes are refused.
 - **Removing a prefix.** Its tags become ordinary user tags again, which anyone who may update the resource can change or delete. Nothing is rewritten, so removing a prefix is the rollback.
 - **Changing a prefix's permission.** Ownership moves to the new permission's holders.
 

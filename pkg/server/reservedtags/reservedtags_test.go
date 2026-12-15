@@ -198,69 +198,41 @@ func TestMatchEqualLiteralsTieBreak(t *testing.T) {
 func TestOnUpdate(t *testing.T) {
 	t.Parallel()
 
-	stored := tags("env", "prod", "k8s.nscale.com/cluster", "c1", "infra.nscale.com/pool", "p1")
+	stored := tags("env", "prod", "k8s.nscale.com/cluster", "c1", "infra.nscale.com/pool", "p1", "envir.nscale.com/owner", "team-a")
 
 	cases := []struct {
 		name     string
 		incoming unikornv1core.TagList
 		holds    reservedtags.Holds
-		want     unikornv1core.TagList
+		denied   string
 	}{
-		{
-			name:     "non-owner omits reserved tags, they are kept",
-			incoming: tags("env", "dev"),
-			holds:    holding(),
-			want:     tags("env", "dev", "k8s.nscale.com/cluster", "c1", "infra.nscale.com/pool", "p1"),
-		},
-		{
-			name:     "non-owner changes a value, stored value kept",
-			incoming: tags("env", "prod", "k8s.nscale.com/cluster", "evil", "infra.nscale.com/pool", "p1"),
-			holds:    holding(),
-			want:     tags("env", "prod", "k8s.nscale.com/cluster", "c1", "infra.nscale.com/pool", "p1"),
-		},
-		{
-			name:     "non-owner adds a reserved tag, dropped",
-			incoming: tags("k8s.nscale.com/new", "x"),
-			holds:    holding(),
-			want:     tags("k8s.nscale.com/cluster", "c1", "infra.nscale.com/pool", "p1"),
-		},
-		{
-			name:     "non-owner faithful round trip",
-			incoming: stored,
-			holds:    holding(),
-			want:     tags("env", "prod", "k8s.nscale.com/cluster", "c1", "infra.nscale.com/pool", "p1"),
-		},
-		{
-			name:     "non-owner case variant is reserved",
-			incoming: tags("K8S.nscale.com/cluster", "evil"),
-			holds:    holding(),
-			want:     tags("k8s.nscale.com/cluster", "c1", "infra.nscale.com/pool", "p1"),
-		},
-		{
-			name:     "owner removes by omission",
-			incoming: tags("env", "prod"),
-			holds:    holding(k8sPermission, "infra:tags"),
-			want:     tags("env", "prod"),
-		},
-		{
-			name:     "owner changes a value",
-			incoming: tags("k8s.nscale.com/cluster", "c2", "infra.nscale.com/pool", "p1"),
-			holds:    holding(k8sPermission, "infra:tags"),
-			want:     tags("k8s.nscale.com/cluster", "c2", "infra.nscale.com/pool", "p1"),
-		},
-		{
-			name:     "owns one prefix, judged separately",
-			incoming: tags("k8s.nscale.com/cluster", "c2", "infra.nscale.com/pool", "evil"),
-			holds:    holding(k8sPermission),
-			want:     tags("k8s.nscale.com/cluster", "c2", "infra.nscale.com/pool", "p1"),
-		},
+		{name: "non-owner omits reserved tags", incoming: tags("env", "dev"), holds: holding(), denied: "k8s.nscale.com/cluster"},
+		{name: "non-owner changes a value", incoming: tags("env", "prod", "k8s.nscale.com/cluster", "evil", "infra.nscale.com/pool", "p1", "envir.nscale.com/owner", "team-a"), holds: holding(), denied: "k8s.nscale.com/cluster"},
+		{name: "non-owner adds a reserved tag", incoming: append(tags("k8s.nscale.com/new", "x"), stored...), holds: holding(), denied: "k8s.nscale.com/new"},
+		{name: "non-owner faithful round trip", incoming: stored, holds: holding()},
+		{name: "non-owner changes unreserved only", incoming: tags("env", "dev", "k8s.nscale.com/cluster", "c1", "infra.nscale.com/pool", "p1", "envir.nscale.com/owner", "team-a"), holds: holding()},
+		{name: "non-owner reorders", incoming: tags("envir.nscale.com/owner", "team-a", "infra.nscale.com/pool", "p1", "k8s.nscale.com/cluster", "c1", "env", "prod"), holds: holding()},
+		{name: "non-owner case variant is a change", incoming: tags("env", "prod", "K8S.nscale.com/cluster", "c1", "infra.nscale.com/pool", "p1", "envir.nscale.com/owner", "team-a"), holds: holding(), denied: "K8S.nscale.com/cluster"},
+		{name: "owner removes by omission", incoming: tags("env", "prod", "envir.nscale.com/owner", "team-a"), holds: holding(k8sPermission, "infra:tags")},
+		{name: "owner changes a value", incoming: tags("k8s.nscale.com/cluster", "c2", "infra.nscale.com/pool", "p1", "envir.nscale.com/owner", "team-a"), holds: holding(k8sPermission, "infra:tags")},
+		{name: "owns one prefix, judged separately", incoming: tags("env", "prod", "k8s.nscale.com/cluster", "c2", "infra.nscale.com/pool", "evil", "envir.nscale.com/owner", "team-a"), holds: holding(k8sPermission), denied: "infra.nscale.com/pool"},
+		{name: "catch-all tag removed by non-owner", incoming: tags("env", "prod", "k8s.nscale.com/cluster", "c1", "infra.nscale.com/pool", "p1"), holds: holding(), denied: "envir.nscale.com/owner"},
+		{name: "added tag named before omitted one", incoming: tags("env", "prod", "k8s.nscale.com/new", "x", "infra.nscale.com/pool", "p1", "envir.nscale.com/owner", "team-a"), holds: holding(), denied: "k8s.nscale.com/new"},
 	}
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 
-			assert.Equal(t, c.want, options().OnUpdate(t.Context(), stored, c.incoming, c.holds))
+			err := options().OnUpdate(t.Context(), stored, c.incoming, c.holds)
+			if c.denied == "" {
+				require.NoError(t, err)
+				return
+			}
+
+			require.Error(t, err)
+			assert.True(t, servererrors.IsForbidden(err))
+			assert.Contains(t, err.Error(), c.denied)
 		})
 	}
 }
@@ -278,14 +250,23 @@ func TestWildcardZeroLabels(t *testing.T) {
 	assert.Contains(t, err.Error(), "nscale.com/x")
 }
 
+// An unchanged tag list needs no permission lookups.
+func TestOnUpdateUnchangedSkipsHolds(t *testing.T) {
+	t.Parallel()
+
+	never := func(string) bool { t.Fatal("holds called for an unchanged list"); return false }
+	stored := tags("env", "prod", "k8s.nscale.com/cluster", "c1")
+
+	require.NoError(t, options().OnUpdate(t.Context(), stored, tags("env", "prod", "k8s.nscale.com/cluster", "c1"), never))
+}
+
 func TestOnUpdateNothingReserved(t *testing.T) {
 	t.Parallel()
 
-	incoming := tags("k8s.nscale.com/cluster", "c2")
 	never := func(string) bool { t.Fatal("holds called with nothing reserved"); return false }
 
-	got := (&reservedtags.Options{}).OnUpdate(t.Context(), tags("k8s.nscale.com/cluster", "c1"), incoming, never)
-	assert.Equal(t, incoming, got)
+	err := (&reservedtags.Options{}).OnUpdate(t.Context(), tags("k8s.nscale.com/cluster", "c1"), tags("k8s.nscale.com/cluster", "c2"), never)
+	require.NoError(t, err)
 }
 
 func TestOnUpdateDuplicateNames(t *testing.T) {
@@ -293,6 +274,26 @@ func TestOnUpdateDuplicateNames(t *testing.T) {
 
 	stored := tags("k8s.nscale.com/a", "1", "k8s.nscale.com/a", "2")
 
-	got := options().OnUpdate(t.Context(), stored, tags("k8s.nscale.com/a", "1"), holding())
-	assert.Equal(t, stored, got)
+	require.NoError(t, options().OnUpdate(t.Context(), stored, tags("k8s.nscale.com/a", "1", "k8s.nscale.com/a", "2"), holding()))
+
+	err := options().OnUpdate(t.Context(), stored, tags("k8s.nscale.com/a", "1"), holding())
+	require.Error(t, err)
+	assert.True(t, servererrors.IsForbidden(err))
+	assert.Contains(t, err.Error(), "k8s.nscale.com/a")
+
+	// Sent twice, stored once: the second copy is an addition.
+	err = options().OnUpdate(t.Context(), tags("k8s.nscale.com/a", "1"), tags("k8s.nscale.com/a", "1", "k8s.nscale.com/a", "1"), holding())
+	require.Error(t, err)
+	assert.True(t, servererrors.IsForbidden(err))
+
+	// Swapping two values of one name changes which one Find returns, so it
+	// is a change, even though the multiset is the same.
+	err = options().OnUpdate(t.Context(), stored, tags("k8s.nscale.com/a", "2", "k8s.nscale.com/a", "1"), holding())
+	require.Error(t, err)
+	assert.True(t, servererrors.IsForbidden(err))
+	assert.Contains(t, err.Error(), "k8s.nscale.com/a")
+
+	// Other names may still move around the duplicates.
+	stored = tags("env", "prod", "k8s.nscale.com/a", "1", "k8s.nscale.com/a", "2")
+	require.NoError(t, options().OnUpdate(t.Context(), stored, tags("k8s.nscale.com/a", "1", "env", "prod", "k8s.nscale.com/a", "2"), holding()))
 }
