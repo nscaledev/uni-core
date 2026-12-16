@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -46,11 +47,12 @@ type Options struct {
 }
 
 func (o *Options) AddFlags(f *pflag.FlagSet) {
-	f.StringToStringVar(&o.Prefixes, "reserved-tag-prefixes", nil, "Reserved tag prefixes, as prefix=permission pairs, where permission is an Identity RBAC permission (endpoint) name such as example:tags. Only callers holding the permission may write tags under the prefix.")
+	f.StringToStringVar(&o.Prefixes, "reserved-tag-prefixes", nil, "Reserved tag prefixes, as prefix=permission pairs, where permission is an Identity RBAC permission (endpoint) name such as example:tags. Only callers holding the permission may write tags under the prefix. A prefix may start with *. to match any number of leading labels, including none; the longest literal wins.")
 }
 
-// Validate refuses empty or malformed entries, and prefixes that overlap, so
-// no tag can match more than one prefix.
+// Validate refuses empty or malformed entries, plain prefixes where one starts
+// with another, and wildcards sharing a literal. A wildcard may overlap a plain
+// prefix or a longer wildcard: match picks the most specific.
 func (o *Options) Validate() error {
 	for prefix, permission := range o.Prefixes {
 		if prefix == "" {
@@ -62,19 +64,38 @@ func (o *Options) Validate() error {
 		}
 
 		// Catches a space after a comma, or a prefix containing "=" that
-		// pflag split early, either of which would reserve the wrong thing.
-		if strings.TrimSpace(prefix) != prefix || strings.TrimSpace(permission) != permission || strings.Contains(permission, "=") {
+		// pflag split early, either of which would reserve the wrong thing,
+		// and a wildcard with nothing after it.
+		if strings.TrimSpace(prefix) != prefix || strings.TrimSpace(permission) != permission || strings.Contains(permission, "=") || prefix == "*." {
 			return fmt.Errorf("%w: %q=%q", ErrMalformed, prefix, permission)
 		}
 
 		for other := range o.Prefixes {
-			if other != prefix && hasPrefixFold(other, prefix) {
+			if overlaps(prefix, other) {
 				return fmt.Errorf("%w: %q and %q", ErrOverlap, prefix, other)
 			}
 		}
 	}
 
 	return nil
+}
+
+// overlaps reports whether two distinct configured prefixes leave a tag
+// without a defined owner: two plain prefixes where other starts with prefix,
+// or two wildcards of the same literal. A wildcard may overlap anything else.
+func overlaps(prefix, other string) bool {
+	literal, wildcard := strings.CutPrefix(prefix, "*.")
+	otherLiteral, otherWildcard := strings.CutPrefix(other, "*.")
+
+	if other == prefix || wildcard != otherWildcard {
+		return false
+	}
+
+	if wildcard {
+		return strings.EqualFold(literal, otherLiteral)
+	}
+
+	return hasPrefixFold(otherLiteral, literal)
 }
 
 // Holds reports whether the caller holds the permission for the operation being
@@ -86,68 +107,132 @@ type Holds func(permission string) bool
 // caller does not own.
 func (o *Options) OnCreate(ctx context.Context, tags unikornv1core.TagList, holds Holds) error {
 	for _, tag := range tags {
-		prefix, permission, ok := o.match(tag.Name)
-		if !ok || holds(permission) {
-			continue
+		if prefix, ok := o.unowned(tag.Name, holds); ok {
+			return refuse(ctx, "create", prefix, tag.Name)
 		}
-
-		log.FromContext(ctx).Info("reserved tag rejected on create", "prefix", prefix, "tag", tag.Name)
-
-		return servererrors.HTTPForbidden(fmt.Sprintf("tag %q is reserved", tag.Name))
 	}
 
 	return nil
 }
 
-// OnUpdate returns the tags to store. Under a prefix the caller owns, the
-// request decides. Under one it does not own, the stored tags are kept and
-// the request is ignored. The result is the accepted request tags in request
-// order, then the kept stored tags in stored order.
-func (o *Options) OnUpdate(ctx context.Context, stored, incoming unikornv1core.TagList, holds Holds) unikornv1core.TagList {
-	if len(o.Prefixes) == 0 {
-		return incoming
+// OnUpdate refuses, with 403, an update that adds, removes or changes a tag
+// under a prefix the caller does not own: the request must carry exactly the
+// stored tags under such a prefix. Names may be reordered, but the values of
+// one name must keep their order, since TagList.Find returns the first.
+// Under a prefix the caller owns, the request decides. A nil error means the
+// caller stores incoming as sent.
+func (o *Options) OnUpdate(ctx context.Context, stored, incoming unikornv1core.TagList, holds Holds) error {
+	if len(o.Prefixes) == 0 || slices.Equal(stored, incoming) {
+		return nil
 	}
 
-	out := make(unikornv1core.TagList, 0, len(incoming))
-
-	// Prefixes where a non-owner tried to add a tag or change a value.
-	changed := map[string]bool{}
+	remaining := o.unownedValues(stored, holds)
 
 	for _, tag := range incoming {
-		prefix, permission, ok := o.match(tag.Name)
-		if !ok || holds(permission) {
-			out = append(out, tag)
+		prefix, ok := o.unowned(tag.Name, holds)
+		if !ok {
 			continue
 		}
 
-		if !stored.Contains(tag) {
-			changed[prefix] = true
+		values := remaining[tag.Name]
+		if len(values) == 0 || values[0] != tag.Value {
+			return refuse(ctx, "update", prefix, tag.Name)
+		}
+
+		remaining[tag.Name] = values[1:]
+	}
+
+	// Stored order, so the omission named is deterministic.
+	for _, tag := range stored {
+		if len(remaining[tag.Name]) > 0 {
+			prefix, _, _ := o.match(tag.Name)
+
+			return refuse(ctx, "update", prefix, tag.Name)
 		}
 	}
+
+	return nil
+}
+
+// unownedValues groups the values of the tags under prefixes the caller does
+// not own by name, in stored order.
+func (o *Options) unownedValues(stored unikornv1core.TagList, holds Holds) map[string][]string {
+	out := make(map[string][]string)
 
 	for _, tag := range stored {
-		if _, permission, ok := o.match(tag.Name); ok && !holds(permission) {
-			out = append(out, tag)
+		if _, ok := o.unowned(tag.Name, holds); ok {
+			out[tag.Name] = append(out[tag.Name], tag.Value)
 		}
-	}
-
-	for prefix := range changed {
-		log.FromContext(ctx).Info("reserved tag change ignored on update", "prefix", prefix)
 	}
 
 	return out
 }
 
-// match returns the reserved prefix the tag name falls under, and its permission.
-// Validate guarantees at most one prefix matches.
+// unowned returns the reserved prefix the tag name falls under when the
+// caller does not own it.
+func (o *Options) unowned(name string, holds Holds) (string, bool) {
+	prefix, permission, ok := o.match(name)
+
+	return prefix, ok && !holds(permission)
+}
+
+func refuse(ctx context.Context, operation, prefix, name string) error {
+	log.FromContext(ctx).Info("reserved tag rejected on "+operation, "prefix", prefix, "tag", name)
+
+	return servererrors.HTTPForbidden(fmt.Sprintf("tag %q is reserved", name))
+}
+
+// match returns the reserved prefix the tag name falls under, as configured,
+// and its permission. Where several match, the longest literal wins, a plain
+// prefix beats a wildcard of the same literal, and two wildcards whose
+// literals are equally long tie-break on the prefix string.
 func (o *Options) match(name string) (string, string, bool) {
+	var bestPrefix, bestPermission string
+
+	best := -1
+
 	for prefix, permission := range o.Prefixes {
-		if hasPrefixFold(name, prefix) {
-			return prefix, permission, true
+		literal, wildcard := strings.CutPrefix(prefix, "*.")
+
+		if !matches(name, literal, wildcard) {
+			continue
+		}
+
+		// Longest literal first, then plain over wildcard, so map order never decides.
+		score := 2 * utf8.RuneCountInString(literal)
+		if !wildcard {
+			score++
+		}
+
+		if score > best || score == best && prefix < bestPrefix {
+			best, bestPrefix, bestPermission = score, prefix, permission
 		}
 	}
 
-	return "", "", false
+	return bestPrefix, bestPermission, best >= 0
+}
+
+// matches reports whether name starts with literal, or, for a wildcard, with
+// literal preceded by zero or more labels each ending in ".". Labels stop at
+// the first "/": the part after it is the key, and skipping into it would let
+// the key choose the owner.
+func matches(name, literal string, wildcard bool) bool {
+	for {
+		if hasPrefixFold(name, literal) {
+			return true
+		}
+
+		if !wildcard {
+			return false
+		}
+
+		i := strings.IndexAny(name, "./")
+		if i < 0 || name[i] == '/' {
+			return false
+		}
+
+		name = name[i+1:]
+	}
 }
 
 // hasPrefixFold is strings.HasPrefix under Unicode simple case folding, as
